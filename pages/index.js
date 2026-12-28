@@ -1,101 +1,199 @@
-import { useState } from 'react';
-import { Container, Alert, Spinner } from 'react-bootstrap';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import Head from 'next/head';
+import { Alert, Button, ButtonGroup, Col, Container, Row } from 'react-bootstrap';
+import DailyForecast from '@/components/DailyForecast';
+import HourlyForecast from '@/components/HourlyForecast';
+import SavedCities from '@/components/SavedCities';
 import SearchBar from '@/components/SearchBar';
 import WeatherCard from '@/components/WeatherCard';
+import WeatherPlaceholder from '@/components/WeatherPlaceholder';
+import useColorMode from '@/hooks/useColorMode';
+import useLocalStorage from '@/hooks/useLocalStorage';
+import { addRecent, isCity, isCityList, isSameCity, removeCity, toggleCity } from '@/lib/cities';
+import { getWeatherTheme } from '@/lib/theme';
+
+const GENERIC_ERROR = 'Something went wrong. Please try again.';
+const NO_CITIES = [];
+const isUnit = (value) => value === 'c' || value === 'f';
 
 export default function Home() {
-  const [weatherData, setWeatherData] = useState(null);
+  const [weather, setWeather] = useState(null);
+  const [city, setCity] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [locating, setLocating] = useState(false);
   const [error, setError] = useState(null);
-  const [darkMode, setDarkMode] = useState(false);
 
-  const handleSearch = async (city) => {
-    setLoading(true);
-    setError(null);
-    setWeatherData(null);
+  const [mode, toggleMode] = useColorMode();
+  const [units, setUnits] = useLocalStorage('weather:units', 'c', isUnit);
+  const [favourites, setFavourites] = useLocalStorage('weather:favourites', NO_CITIES, isCityList);
+  const [recents, setRecents] = useLocalStorage('weather:recents', NO_CITIES, isCityList);
+  const [lastCity, setLastCity, lastCityReady] = useLocalStorage('weather:last-city', null, isCity);
 
-    try {
-      const apiKey = process.env.NEXT_PUBLIC_WEATHER_API_KEY;
-      const res = await fetch(
-        `https://api.weatherapi.com/v1/current.json?key=${apiKey}&q=${city}`
-      );
+  // Each new action takes the next number; answers to older actions are ignored.
+  const latestRequest = useRef(0);
+  const restored = useRef(false);
 
-      const data = await res.json();
-      console.log(data, 'Weather data received');
+  const loadWeather = useCallback(
+    async (q, { fromLocation = false } = {}) => {
+      const request = ++latestRequest.current;
+      setLocating(false);
+      setLoading(true);
+      setError(null);
+      setWeather(null);
 
-      if (!data.location) {
-        throw new Error(`City '${city}' not found. Please try another one.`);
+      try {
+        const res = await fetch(`/api/weather?${new URLSearchParams({ q })}`);
+        const data = await res.json().catch(() => null);
+        if (request !== latestRequest.current) return;
+        if (!res.ok || !data) {
+          setError(data?.error ?? GENERIC_ERROR);
+          return;
+        }
+
+        const { name, region, country } = data.location;
+        // Coordinates are never stored: a located city is saved by its name.
+        const savedQuery = fromLocation ? [name, region, country].filter(Boolean).join(', ') : q;
+        const found = { name, region, country, q: savedQuery };
+        setWeather(data);
+        setCity(found);
+        setLastCity(found);
+        setRecents((items) => addRecent(items, found));
+      } catch {
+        if (request === latestRequest.current) setError('Could not connect. Check your internet connection.');
+      } finally {
+        if (request === latestRequest.current) setLoading(false);
       }
+    },
+    [setLastCity, setRecents]
+  );
 
-      setWeatherData(data);
-    } catch (err) {
-      setError(err.message || 'Something went wrong');
-    } finally {
-      setLoading(false);
+  // Reopen the last city once, after the saved settings have loaded.
+  useEffect(() => {
+    if (!lastCityReady || restored.current) return;
+    restored.current = true;
+    if (lastCity && latestRequest.current === 0) loadWeather(lastCity.q);
+  }, [lastCityReady, lastCity, loadWeather]);
+
+  const handleLocate = () => {
+    if (!navigator.geolocation) {
+      setError('Your browser does not support location. Search for a city instead.');
+      return;
     }
+
+    const request = ++latestRequest.current;
+    setLoading(false);
+    setLocating(true);
+    setError(null);
+    navigator.geolocation.getCurrentPosition(
+      ({ coords }) => {
+        if (request !== latestRequest.current) return;
+        // Two decimals is about 1 km: enough for weather, without sending an exact position.
+        loadWeather(`${coords.latitude.toFixed(2)},${coords.longitude.toFixed(2)}`, { fromLocation: true });
+      },
+      (err) => {
+        if (request !== latestRequest.current) return;
+        setLocating(false);
+        setError(
+          err.code === 1
+            ? 'Location access is blocked. Allow it in your browser, or search for a city.'
+            : 'Could not find your location. Search for a city instead.'
+        );
+      },
+      { timeout: 10000, maximumAge: 300000 }
+    );
   };
 
+  const handleReset = () => {
+    latestRequest.current++;
+    setWeather(null);
+    setError(null);
+    setLoading(false);
+    setLocating(false);
+    setLastCity(null);
+  };
+
+  const theme = weather ? getWeatherTheme(weather.current.code) : 'clear';
+  const time = weather && !weather.current.isDay ? 'night' : 'day';
+  const otherMode = mode === 'dark' ? 'light' : 'dark';
+
   return (
-    <div className={darkMode ? 'bg-dark text-light min-vh-100' : 'bg-light text-dark min-vh-100'}>
-      <Container className="py-5">
-        {/* Dark Mode Toggle */}
-        <div className="d-flex justify-content-end mb-3">
-          <div className="form-check form-switch">
-            <input
-              className="form-check-input"
-              type="checkbox"
-              id="darkModeSwitch"
-              checked={darkMode}
-              onChange={() => setDarkMode(!darkMode)}
+    <>
+      <Head>
+        <title>{weather ? `${weather.location.name} weather | Weather App` : 'Weather App'}</title>
+        <meta name="description" content="Current weather, hourly and 3-day forecasts for any city." />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+      </Head>
+
+      <div className="weather-page" data-weather={theme} data-time={time}>
+        <Container className="page-content">
+          <header className="d-flex justify-content-between align-items-center gap-2 mb-4">
+            <h1 className="mb-0">
+              <button type="button" className="brand" onClick={handleReset}>
+                Weather App
+              </button>
+            </h1>
+            <div className="d-flex gap-2">
+              <ButtonGroup className="unit-switch" aria-label="Units">
+                {['c', 'f'].map((unit) => (
+                  <Button key={unit} size="sm" active={units === unit} aria-pressed={units === unit} onClick={() => setUnits(unit)}>
+                    °{unit.toUpperCase()}
+                  </Button>
+                ))}
+              </ButtonGroup>
+              <Button size="sm" className="glass-button" aria-label={`Switch to ${otherMode} mode`} onClick={toggleMode}>
+                {mode === 'dark' ? 'Dark' : 'Light'}
+              </Button>
+            </div>
+          </header>
+
+          <main>
+            {!weather && !loading && !error && (
+              <p className="empty-state">Search for a city or use your location to get started 🌍</p>
+            )}
+
+            <SearchBar onSearch={loadWeather} onLocate={handleLocate} locating={locating} />
+            <SavedCities
+              favourites={favourites}
+              recents={recents}
+              onSelect={loadWeather}
+              onRemoveFavourite={(item) => setFavourites((items) => removeCity(items, item))}
+              onRemoveRecent={(item) => setRecents((items) => removeCity(items, item))}
             />
-            <label className="form-check-label ms-2" htmlFor="darkModeSwitch">
-              {darkMode ? 'Dark Mode' : 'Light Mode'}
-            </label>
-          </div>
-        </div>
-        
-        <h1 className="mb-4 text-center">
-          <span
-          style={{ cursor: 'pointer', userSelect: 'none' }}
-          onClick={() => {
-            setWeatherData(null);
-            setError(null);
-            setLoading(false);
-          }}>
-            Weather App
-          </span>
-        </h1>
 
-      <Container className="py-5">
-      {/* Empty state prompt */}
-      { !weatherData && !loading && !error && (
-        <p variant="info" className="text-center">
-          Enter a city to get started 🌍
-        </p>
-      )}
+            {error && (
+              <Alert variant="danger" className="text-center">
+                {error}
+              </Alert>
+            )}
 
-      {/* This we are importing from SearchBar.js */}
-      <SearchBar onSearch={handleSearch} />
+            {loading && <WeatherPlaceholder />}
 
-      {/* Spinner while loading */}
-      {loading && (
-        <div className="text-center mt-4">
-          <Spinner animation="border" />
-        </div>
-      )}
+            {weather && (
+              <Row className="g-3 animate__animated animate__fadeIn">
+                <Col lg={4}>
+                  <WeatherCard
+                    data={weather}
+                    units={units}
+                    isFavourite={favourites.some((item) => isSameCity(item, city))}
+                    onToggleFavourite={() => setFavourites((items) => toggleCity(items, city))}
+                  />
+                </Col>
+                <Col lg={8} className="d-flex flex-column gap-3">
+                  <HourlyForecast hours={weather.hours} current={weather.current} units={units} />
+                  <DailyForecast days={weather.days} units={units} />
+                </Col>
+              </Row>
+            )}
+          </main>
 
-      {error && (
-        <div style={{ maxWidth: '635px', margin: '0 auto' }}>
-          <Alert variant="danger" className="mt-3 py-2 text-center">
-            {error}
-          </Alert>
-        </div>
-      )}
-
-      {/* This we are importing from WeatherCard.js */}
-    <WeatherCard data={weatherData} darkMode={darkMode} />
-    </Container>
-    </Container>
-    </div>
+          <footer className="page-footer">
+            Built by <a href="https://geostacklabs.com" target="_blank" rel="noopener noreferrer">GeoStackLabs.com</a> · Powered by{' '}
+            <a href="https://www.weatherapi.com/" target="_blank" rel="noopener noreferrer">
+              WeatherAPI.com
+            </a>
+          </footer>
+        </Container>
+      </div>
+    </>
   );
 }
